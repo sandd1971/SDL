@@ -600,6 +600,47 @@ extern SDL_DECLSPEC SDL_AudioDeviceID * SDLCALL SDL_GetAudioRecordingDevices(int
 extern SDL_DECLSPEC const char * SDLCALL SDL_GetAudioDeviceName(SDL_AudioDeviceID devid);
 
 /**
+ * Get the properties associated with a specific audio device.
+ *
+ * The returned property set always belongs to the underlying physical device.
+ * If a logical device ID is supplied, SDL resolves it to its physical device
+ * first.
+ *
+ * The following properties may be provided by SDL:
+ *
+ * - `SDL_PROP_AUDIO_DEVICE_STABLE_ID_STRING`: a backend-provided identifier
+ *   that is intended to be stable for the same physical endpoint across
+ *   hotplug/re-enumeration where the platform supports this concept.
+ *
+ * On Windows:
+ *
+ * - `SDL_PROP_AUDIO_DEVICE_WINDOWS_ENDPOINT_ID_STRING`: the MMDevice endpoint
+ *   ID string.
+ * - `SDL_PROP_AUDIO_DEVICE_WINDOWS_CONTAINER_ID_STRING`: the Windows device
+ *   container GUID for the endpoint, when available.
+ *
+ * All properties are optional and may differ across SDL versions and
+ * backends. Missing properties are not an error.
+ *
+ * \\param devid the instance ID of the device to query.
+ * \\returns a valid property ID on success or 0 on failure; call
+ *          SDL_GetError() for more information.
+ *
+ * \\threadsafety It is safe to call this function from any thread.
+ *
+ * \\since This function is available since SDL 3.4.0.
+ *
+ * \\sa SDL_GetAudioDeviceName
+ * \\sa SDL_GetAudioPlaybackDevices
+ * \\sa SDL_GetAudioRecordingDevices
+ */
+extern SDL_DECLSPEC SDL_PropertiesID SDLCALL SDL_GetAudioDeviceProperties(SDL_AudioDeviceID devid);
+
+#define SDL_PROP_AUDIO_DEVICE_STABLE_ID_STRING               "SDL.audio.device.stable_id"
+#define SDL_PROP_AUDIO_DEVICE_WINDOWS_ENDPOINT_ID_STRING      "SDL.audio.device.windows.endpoint_id"
+#define SDL_PROP_AUDIO_DEVICE_WINDOWS_CONTAINER_ID_STRING     "SDL.audio.device.windows.container_id"
+
+/**
  * Get the current audio format of a specific audio device.
  *
  * For an opened device, this will report the format the device is currently

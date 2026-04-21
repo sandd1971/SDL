@@ -25,6 +25,9 @@
 #include "SDL_windowsvideo.h"
 #include "../../events/SDL_displayevents_c.h"
 
+#include <devpkey.h>
+#include <setupapi.h>
+
 #ifdef HAVE_DXGI1_6_H
 #define COBJMACROS
 #include <dxgi1_6.h>
@@ -40,6 +43,70 @@
 
 // #define DEBUG_MODES
 // #define HIGHDPI_DEBUG_VERBOSE
+
+/* Avoid external symbol linkage requirements for DEVPKEY_Device_ContainerId on older toolchains. */
+static const DEVPROPKEY SDL_DEVPKEY_Device_ContainerId = {
+    { 0x8c7ed206, 0x3f8a, 0x4827, { 0xb3, 0xab, 0xae, 0x9e, 0x1f, 0xae, 0xfc, 0x6c } },
+    2
+};
+
+static char *WIN_GetContainerIdForMonitorDevicePath(LPCWSTR device_path)
+{
+    HDEVINFO devinfo = INVALID_HANDLE_VALUE;
+    SP_DEVICE_INTERFACE_DATA ifdata;
+    SP_DEVINFO_DATA devdata;
+    DEVPROPTYPE property_type = 0;
+    GUID container_guid;
+    DWORD value_size = sizeof(container_guid);
+    WCHAR guid_buffer[64];
+
+    if (!device_path || !*device_path) {
+        return NULL;
+    }
+
+    devinfo = SetupDiCreateDeviceInfoList(NULL, NULL);
+    if (devinfo == INVALID_HANDLE_VALUE) {
+        return NULL;
+    }
+
+    SDL_zero(ifdata);
+    ifdata.cbSize = sizeof(ifdata);
+    if (!SetupDiOpenDeviceInterfaceW(devinfo, device_path, 0, &ifdata)) {
+        SetupDiDestroyDeviceInfoList(devinfo);
+        return NULL;
+    }
+
+    SDL_zero(devdata);
+    devdata.cbSize = sizeof(devdata);
+    if (!SetupDiGetDeviceInterfaceDetailW(devinfo, &ifdata, NULL, 0, NULL, &devdata)) {
+        if (GetLastError() != ERROR_INSUFFICIENT_BUFFER) {
+            SetupDiDestroyDeviceInfoList(devinfo);
+            return NULL;
+        }
+    }
+
+    SDL_zero(container_guid);
+    if (!SetupDiGetDevicePropertyW(devinfo,
+                                   &devdata,
+                                   &SDL_DEVPKEY_Device_ContainerId,
+                                   &property_type,
+                                   (PBYTE)&container_guid,
+                                   value_size,
+                                   &value_size,
+                                   0) ||
+        property_type != DEVPROP_TYPE_GUID) {
+        SetupDiDestroyDeviceInfoList(devinfo);
+        return NULL;
+    }
+
+    SetupDiDestroyDeviceInfoList(devinfo);
+
+    if (StringFromGUID2(&container_guid, guid_buffer, (int)SDL_arraysize(guid_buffer)) <= 0) {
+        return NULL;
+    }
+
+    return WIN_StringToUTF8W(guid_buffer);
+}
 
 static void WIN_UpdateDisplayMode(SDL_VideoDevice *_this, LPCWSTR deviceName, DWORD index, SDL_DisplayMode *mode)
 {
@@ -552,6 +619,102 @@ static void WIN_GetHDRProperties(SDL_VideoDevice *_this, HMONITOR hMonitor, SDL_
 }
 #endif // HAVE_DXGI1_6_H
 
+static void WIN_SetDisplayIdentityProperties(SDL_PropertiesID props, HMONITOR hMonitor)
+{
+    SDL_SetPointerProperty(props, SDL_PROP_DISPLAY_WINDOWS_HMONITOR_POINTER, hMonitor);
+
+    MONITORINFOEXW monitor_info;
+    SDL_zero(monitor_info);
+    monitor_info.cbSize = sizeof(monitor_info);
+    if (!GetMonitorInfoW(hMonitor, (MONITORINFO *)&monitor_info)) {
+        return;
+    }
+
+    LONG rc = ERROR_SUCCESS;
+    UINT32 path_count = 0;
+    UINT32 mode_count = 0;
+    DISPLAYCONFIG_PATH_INFO *path_infos = NULL;
+    DISPLAYCONFIG_MODE_INFO *mode_infos = NULL;
+
+    do {
+        rc = GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &path_count, &mode_count);
+        if (rc != ERROR_SUCCESS) {
+            return;
+        }
+
+        SDL_free(path_infos);
+        SDL_free(mode_infos);
+        path_infos = (DISPLAYCONFIG_PATH_INFO *)SDL_malloc(sizeof(*path_infos) * path_count);
+        mode_infos = (DISPLAYCONFIG_MODE_INFO *)SDL_malloc(sizeof(*mode_infos) * mode_count);
+        if (!path_infos || !mode_infos) {
+            SDL_free(path_infos);
+            SDL_free(mode_infos);
+            return;
+        }
+
+        rc = QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS,
+                                &path_count,
+                                path_infos,
+                                &mode_count,
+                                mode_infos,
+                                NULL);
+    } while (rc == ERROR_INSUFFICIENT_BUFFER);
+
+    if (rc != ERROR_SUCCESS) {
+        SDL_free(path_infos);
+        SDL_free(mode_infos);
+        return;
+    }
+
+    for (UINT32 i = 0; i < path_count; ++i) {
+        DISPLAYCONFIG_SOURCE_DEVICE_NAME source_name;
+        DISPLAYCONFIG_TARGET_DEVICE_NAME target_name;
+        SDL_zero(source_name);
+        SDL_zero(target_name);
+        source_name.header.type = DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME;
+        source_name.header.size = sizeof(source_name);
+        source_name.header.adapterId = path_infos[i].sourceInfo.adapterId;
+        source_name.header.id = path_infos[i].sourceInfo.id;
+
+        if (DisplayConfigGetDeviceInfo(&source_name.header) != ERROR_SUCCESS) {
+            continue;
+        }
+
+        if (SDL_wcscmp(source_name.viewGdiDeviceName, monitor_info.szDevice) != 0) {
+            continue;
+        }
+
+        target_name.header.type = DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME;
+        target_name.header.size = sizeof(target_name);
+        target_name.header.adapterId = path_infos[i].targetInfo.adapterId;
+        target_name.header.id = path_infos[i].targetInfo.id;
+        if (DisplayConfigGetDeviceInfo(&target_name.header) == ERROR_SUCCESS) {
+            char *container_utf8 = WIN_GetContainerIdForMonitorDevicePath(target_name.monitorDevicePath);
+            if (container_utf8 && *container_utf8) {
+                SDL_SetStringProperty(props, SDL_PROP_DISPLAY_WINDOWS_CONTAINER_ID_STRING, container_utf8);
+            }
+            SDL_free(container_utf8);
+        }
+
+        char stable_buf[160] = { 0 };
+        SDL_snprintf(stable_buf,
+                     sizeof(stable_buf),
+                     "win.displaycfg:luid=%08lx%08lx,target=%u,source=%u,tech=%u",
+                     (unsigned long)path_infos[i].targetInfo.adapterId.HighPart,
+                     (unsigned long)path_infos[i].targetInfo.adapterId.LowPart,
+                     (unsigned int)path_infos[i].targetInfo.id,
+                     (unsigned int)path_infos[i].sourceInfo.id,
+                     (unsigned int)path_infos[i].targetInfo.outputTechnology);
+
+        SDL_SetStringProperty(props, SDL_PROP_DISPLAY_WINDOWS_DISPLAYCONFIG_PATH_STRING, stable_buf);
+        SDL_SetStringProperty(props, SDL_PROP_DISPLAY_STABLE_ID_STRING, stable_buf);
+        break;
+    }
+
+    SDL_free(path_infos);
+    SDL_free(mode_infos);
+}
+
 static void WIN_AddDisplay(SDL_VideoDevice *_this, HMONITOR hMonitor, const MONITORINFOEXW *info, int *display_index)
 {
     int i, index = *display_index;
@@ -606,7 +769,7 @@ static void WIN_AddDisplay(SDL_VideoDevice *_this, HMONITOR hMonitor, const MONI
             internal->state = DisplayUnchanged;
 
             SDL_PropertiesID props = SDL_GetDisplayProperties(_this->displays[i]->id);
-            SDL_SetPointerProperty(props, SDL_PROP_DISPLAY_WINDOWS_HMONITOR_POINTER, hMonitor);
+            WIN_SetDisplayIdentityProperties(props, hMonitor);
 
             if (!_this->setting_display_mode) {
                 SDL_VideoDisplay *existing_display = _this->displays[i];
@@ -671,7 +834,7 @@ static void WIN_AddDisplay(SDL_VideoDevice *_this, HMONITOR hMonitor, const MONI
         mode.internal = NULL;
 
         SDL_PropertiesID props = SDL_GetDisplayProperties(displayID);
-        SDL_SetPointerProperty(props, SDL_PROP_DISPLAY_WINDOWS_HMONITOR_POINTER, hMonitor);
+        WIN_SetDisplayIdentityProperties(props, hMonitor);
     } else {
         SDL_free(displaydata);
     }

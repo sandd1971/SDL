@@ -52,6 +52,7 @@ static const IID SDL_IID_IMMDeviceEnumerator = { 0xa95664d2, 0x9614, 0x4f35,{ 0x
 static const IID SDL_IID_IMMNotificationClient = { 0x7991eec9, 0x7e89, 0x4d85,{ 0x83, 0x90, 0x6c, 0x70, 0x3c, 0xec, 0x60, 0xc0 } };
 static const IID SDL_IID_IMMEndpoint = { 0x1be09788, 0x6894, 0x4089,{ 0x85, 0x86, 0x9a, 0x2a, 0x6c, 0x26, 0x5a, 0xc5 } };
 static const PROPERTYKEY SDL_PKEY_Device_FriendlyName = { { 0xa45c254e, 0xdf1c, 0x4efd,{ 0x80, 0x20, 0x67, 0xd1, 0x46, 0xa8, 0x50, 0xe0, } }, 14 };
+static const PROPERTYKEY SDL_PKEY_Device_ContainerId = { { 0x8c7ed206, 0x3f8a, 0x4827,{ 0xb3, 0xab, 0xae, 0x9e, 0x1f, 0xae, 0xfc, 0x6c, } }, 2 };
 static const PROPERTYKEY SDL_PKEY_AudioEngine_DeviceFormat = { { 0xf19f064d, 0x82c, 0x4e27,{ 0xbc, 0x73, 0x68, 0x82, 0xa1, 0xbb, 0x8e, 0x4c, } }, 0 };
 static const PROPERTYKEY SDL_PKEY_AudioEndpoint_GUID = { { 0x1da5d803, 0xd492, 0x4edd,{ 0x8c, 0x23, 0xe0, 0xc0, 0xff, 0xee, 0x7f, 0x0e, } }, 4 };
 /* *INDENT-ON* */ // clang-format on
@@ -110,6 +111,53 @@ static void GetMMDeviceInfo(IMMDevice *device, char **utf8dev, WAVEFORMATEXTENSI
     }
 }
 
+static void SetAudioDeviceIdentityProperties(SDL_AudioDevice *device, IMMDevice *immdevice, LPCWSTR devid)
+{
+    if (!device || !device->props || !devid) {
+        return;
+    }
+
+    char *endpoint_utf8 = WIN_StringToUTF8W(devid);
+    if (!endpoint_utf8) {
+        return;
+    }
+
+    SDL_SetStringProperty(device->props, "SDL.audio.device.windows.endpoint_id", endpoint_utf8);
+    SDL_SetStringProperty(device->props, "SDL.audio.device.stable_id", endpoint_utf8);
+    SDL_free(endpoint_utf8);
+
+    if (immdevice) {
+        IPropertyStore *props = NULL;
+        if (SUCCEEDED(IMMDevice_OpenPropertyStore(immdevice, STGM_READ, &props))) {
+            PROPVARIANT var;
+            PropVariantInit(&var);
+            if (SUCCEEDED(IPropertyStore_GetValue(props, &SDL_PKEY_Device_ContainerId, &var))) {
+                const WCHAR *container_text = NULL;
+                WCHAR guid_buffer[64];
+                SDL_zeroa(guid_buffer);
+
+                if (var.vt == VT_LPWSTR && var.pwszVal && var.pwszVal[0] != L'\0') {
+                    container_text = var.pwszVal;
+                } else if (var.vt == VT_CLSID && var.puuid != NULL) {
+                    if (StringFromGUID2(var.puuid, guid_buffer, (int)SDL_arraysize(guid_buffer)) > 0) {
+                        container_text = guid_buffer;
+                    }
+                }
+
+                if (container_text) {
+                    char *container_utf8 = WIN_StringToUTF8W(container_text);
+                    if (container_utf8) {
+                        SDL_SetStringProperty(device->props, "SDL.audio.device.windows.container_id", container_utf8);
+                        SDL_free(container_utf8);
+                    }
+                }
+            }
+            PropVariantClear(&var);
+            IPropertyStore_Release(props);
+        }
+    }
+}
+
 void SDL_IMMDevice_FreeDeviceHandle(SDL_AudioDevice *device)
 {
     if (device && device->handle) {
@@ -120,7 +168,7 @@ void SDL_IMMDevice_FreeDeviceHandle(SDL_AudioDevice *device)
     }
 }
 
-static SDL_AudioDevice *SDL_IMMDevice_Add(const bool recording, const char *devname, WAVEFORMATEXTENSIBLE *fmt, LPCWSTR devid, GUID *dsoundguid, SDL_AudioFormat force_format, bool supports_recording_playback_devices)
+static SDL_AudioDevice *SDL_IMMDevice_Add(const bool recording, IMMDevice *immdevice, const char *devname, WAVEFORMATEXTENSIBLE *fmt, LPCWSTR devid, GUID *dsoundguid, SDL_AudioFormat force_format, bool supports_recording_playback_devices)
 {
     /* You can have multiple endpoints on a device that are mutually exclusive ("Speakers" vs "Line Out" or whatever).
        In a perfect world, things that are unplugged won't be in this collection. The only gotcha is probably for
@@ -165,6 +213,9 @@ static SDL_AudioDevice *SDL_IMMDevice_Add(const bool recording, const char *devn
         spec.format = (force_format != SDL_AUDIO_UNKNOWN) ? force_format : SDL_WaveFormatExToSDLFormat((WAVEFORMATEX *)fmt);
 
         device = SDL_AddAudioDevice(recording, devname, &spec, handle);
+        if (device) {
+            SetAudioDeviceIdentityProperties(device, immdevice, devid);
+        }
 
         if (!recording && supports_recording_playback_devices) {
             // handle is freed by SDL_IMMDevice_FreeDeviceHandle!
@@ -181,7 +232,10 @@ static SDL_AudioDevice *SDL_IMMDevice_Add(const bool recording, const char *devn
 
             SDL_copyp(&recording_handle->directsound_guid, dsoundguid);
 
-            if (!SDL_AddAudioDevice(true, devname, &spec, recording_handle)) {
+            SDL_AudioDevice *recording_device = SDL_AddAudioDevice(true, devname, &spec, recording_handle);
+            if (recording_device) {
+                SetAudioDeviceIdentityProperties(recording_device, immdevice, devid);
+            } else {
                 SDL_free(recording_handle->immdevice_id);
                 SDL_free(recording_handle);
             }
@@ -280,7 +334,7 @@ static HRESULT STDMETHODCALLTYPE SDLMMNotificationClient_OnDeviceStateChanged(IM
                     GUID dsoundguid;
                     GetMMDeviceInfo(device, &utf8dev, &fmt, &dsoundguid);
                     if (utf8dev) {
-                        SDL_IMMDevice_Add(recording, utf8dev, &fmt, pwstrDeviceId, &dsoundguid, client->force_format, client->supports_recording_playback_devices);
+                        SDL_IMMDevice_Add(recording, device, utf8dev, &fmt, pwstrDeviceId, &dsoundguid, client->force_format, client->supports_recording_playback_devices);
                         SDL_free(utf8dev);
                     }
                 } else {
@@ -446,7 +500,7 @@ static void EnumerateEndpointsForFlow(const bool recording, SDL_AudioDevice **de
                 SDL_zero(dsoundguid);
                 GetMMDeviceInfo(immdevice, &devname, &fmt, &dsoundguid);
                 if (devname) {
-                    SDL_AudioDevice *sdldevice = SDL_IMMDevice_Add(recording, devname, &fmt, devid, &dsoundguid, force_format, supports_recording_playback_devices);
+                    SDL_AudioDevice *sdldevice = SDL_IMMDevice_Add(recording, immdevice, devname, &fmt, devid, &dsoundguid, force_format, supports_recording_playback_devices);
                     if (default_device && default_devid && SDL_wcscmp(default_devid, devid) == 0) {
                         *default_device = sdldevice;
                     }

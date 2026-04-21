@@ -298,6 +298,9 @@ struct SDL_AudioDevice
     // human-readable name of the device. ("SoundBlaster Pro 16")
     char *name;
 
+    // Properties associated with this physical device.
+    SDL_PropertiesID props;
+
     // the unique instance ID of this device.
     SDL_AudioDeviceID instance_id;
 

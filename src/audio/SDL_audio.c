@@ -595,6 +595,7 @@ static void DestroyPhysicalAudioDevice(SDL_AudioDevice *device)
     SDL_DestroyCondition(device->close_cond);
     SDL_free(device->work_buffer);
     SDL_free(device->chmap);
+    SDL_DestroyProperties(device->props);
     SDL_free(device->name);
     SDL_free(device);
 }
@@ -640,8 +641,16 @@ static SDL_AudioDevice *CreatePhysicalAudioDevice(const char *name, bool recordi
         return NULL;
     }
 
+    device->props = SDL_CreateProperties();
+    if (!device->props) {
+        SDL_free(device->name);
+        SDL_free(device);
+        return NULL;
+    }
+
     device->lock = SDL_CreateMutex();
     if (!device->lock) {
+        SDL_DestroyProperties(device->props);
         SDL_free(device->name);
         SDL_free(device);
         return NULL;
@@ -650,6 +659,7 @@ static SDL_AudioDevice *CreatePhysicalAudioDevice(const char *name, bool recordi
     device->close_cond = SDL_CreateCondition();
     if (!device->close_cond) {
         SDL_DestroyMutex(device->lock);
+        SDL_DestroyProperties(device->props);
         SDL_free(device->name);
         SDL_free(device);
         return NULL;
@@ -672,6 +682,7 @@ static SDL_AudioDevice *CreatePhysicalAudioDevice(const char *name, bool recordi
     } else {
         SDL_DestroyCondition(device->close_cond);
         SDL_DestroyMutex(device->lock);
+        SDL_DestroyProperties(device->props);
         SDL_free(device->name);
         SDL_free(device);
         device = NULL;
@@ -1599,6 +1610,45 @@ const char *SDL_GetAudioDeviceName(SDL_AudioDeviceID devid)
             SDL_assert(device->instance_id == devid);
             result = SDL_GetPersistentString(device->name);
         }
+        SDL_UnlockRWLock(current_audio.subsystem_rwlock);
+    }
+
+    return result;
+}
+
+SDL_PropertiesID SDL_GetAudioDeviceProperties(SDL_AudioDeviceID devid)
+{
+    SDL_PropertiesID result = 0;
+
+    if (!SDL_GetCurrentAudioDriver()) {
+        SDL_SetError("Audio subsystem is not initialized");
+    } else {
+        const bool islogical = SDL_IsAudioDeviceLogical(devid);
+        const void *vdev = NULL;
+
+        SDL_LockRWLockForReading(current_audio.subsystem_rwlock);
+
+        if (devid == SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK) {
+            devid = current_audio.default_playback_device_id;
+        } else if (devid == SDL_AUDIO_DEVICE_DEFAULT_RECORDING) {
+            devid = current_audio.default_recording_device_id;
+        }
+
+        SDL_FindInHashTable(islogical ? current_audio.device_hash_logical : current_audio.device_hash_physical,
+                            (const void *) (uintptr_t) devid,
+                            &vdev);
+        if (!vdev) {
+            SDL_SetError("Invalid audio device instance ID");
+        } else if (islogical) {
+            const SDL_LogicalAudioDevice *logdev = (const SDL_LogicalAudioDevice *) vdev;
+            SDL_assert(logdev->instance_id == devid);
+            result = logdev->physical_device->props;
+        } else {
+            const SDL_AudioDevice *device = (const SDL_AudioDevice *) vdev;
+            SDL_assert(device->instance_id == devid);
+            result = device->props;
+        }
+
         SDL_UnlockRWLock(current_audio.subsystem_rwlock);
     }
 

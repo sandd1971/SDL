@@ -609,15 +609,17 @@ extern SDL_DECLSPEC const char * SDLCALL SDL_GetAudioDeviceName(SDL_AudioDeviceI
  * The following properties may be provided by SDL:
  *
  * - `SDL_PROP_AUDIO_DEVICE_STABLE_ID_STRING`: a backend-provided identifier
- *   that is intended to be stable for the same physical endpoint across
- *   hotplug/re-enumeration where the platform supports this concept.
+ *   that is intended to remain stable for the same physical device across
+ *   hotplug/re-enumeration where the platform supports this concept. On
+ *   Windows, this is the device container GUID when available.
  *
  * On Windows:
  *
  * - `SDL_PROP_AUDIO_DEVICE_WINDOWS_ENDPOINT_ID_STRING`: the MMDevice endpoint
- *   ID string.
- * - `SDL_PROP_AUDIO_DEVICE_WINDOWS_CONTAINER_ID_STRING`: the Windows device
- *   container GUID for the endpoint, when available.
+ *   ID string for the current endpoint instance.
+ * - `SDL_PROP_AUDIO_DEVICE_WINDOWS_CONTAINER_ID_STRING`: a compatibility
+ *   alias for the Windows device container GUID. This is the same value as
+ *   `SDL_PROP_AUDIO_DEVICE_STABLE_ID_STRING` when available.
  *
  * All properties are optional and may differ across SDL versions and
  * backends. Missing properties are not an error.
@@ -638,7 +640,7 @@ extern SDL_DECLSPEC SDL_PropertiesID SDLCALL SDL_GetAudioDeviceProperties(SDL_Au
 
 #define SDL_PROP_AUDIO_DEVICE_STABLE_ID_STRING               "SDL.audio.device.stable_id"
 #define SDL_PROP_AUDIO_DEVICE_WINDOWS_ENDPOINT_ID_STRING      "SDL.audio.device.windows.endpoint_id"
-#define SDL_PROP_AUDIO_DEVICE_WINDOWS_CONTAINER_ID_STRING     "SDL.audio.device.windows.container_id"
+#define SDL_PROP_AUDIO_DEVICE_WINDOWS_CONTAINER_ID_STRING     SDL_PROP_AUDIO_DEVICE_STABLE_ID_STRING
 
 /**
  * Get the current audio format of a specific audio device.

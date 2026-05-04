@@ -691,6 +691,7 @@ static void WIN_SetDisplayIdentityProperties(SDL_PropertiesID props, HMONITOR hM
         if (DisplayConfigGetDeviceInfo(&target_name.header) == ERROR_SUCCESS) {
             char *container_utf8 = WIN_GetContainerIdForMonitorDevicePath(target_name.monitorDevicePath);
             if (container_utf8 && *container_utf8) {
+                SDL_SetStringProperty(props, SDL_PROP_DISPLAY_STABLE_ID_STRING, container_utf8);
                 SDL_SetStringProperty(props, SDL_PROP_DISPLAY_WINDOWS_CONTAINER_ID_STRING, container_utf8);
             }
             SDL_free(container_utf8);
@@ -707,7 +708,9 @@ static void WIN_SetDisplayIdentityProperties(SDL_PropertiesID props, HMONITOR hM
                      (unsigned int)path_infos[i].targetInfo.outputTechnology);
 
         SDL_SetStringProperty(props, SDL_PROP_DISPLAY_WINDOWS_DISPLAYCONFIG_PATH_STRING, stable_buf);
-        SDL_SetStringProperty(props, SDL_PROP_DISPLAY_STABLE_ID_STRING, stable_buf);
+        if (!SDL_HasProperty(props, SDL_PROP_DISPLAY_STABLE_ID_STRING)) {
+            SDL_SetStringProperty(props, SDL_PROP_DISPLAY_STABLE_ID_STRING, stable_buf);
+        }
         break;
     }
 

@@ -654,7 +654,8 @@ extern SDL_DECLSPEC SDL_DisplayID SDLCALL SDL_GetPrimaryDisplay(void);
  *   at the display level.
  * - `SDL_PROP_DISPLAY_STABLE_ID_STRING`: a backend-provided identifier that
  *   is intended to remain stable for the same physical display across
- *   hotplug/re-enumeration where the platform supports this concept.
+ *   hotplug/re-enumeration where the platform supports this concept. On
+ *   Windows, this is the monitor device container GUID when available.
  *
  * On KMS/DRM:
  *
@@ -673,10 +674,12 @@ extern SDL_DECLSPEC SDL_DisplayID SDLCALL SDL_GetPrimaryDisplay(void);
  *
  * - `SDL_PROP_DISPLAY_WINDOWS_HMONITOR_POINTER`: the monitor handle
  *   (HMONITOR) associated with the display
- * - `SDL_PROP_DISPLAY_WINDOWS_DISPLAYCONFIG_PATH_STRING`: a stable identifier
- *   derived from DisplayConfig adapter/source/target path information.
- * - `SDL_PROP_DISPLAY_WINDOWS_CONTAINER_ID_STRING`: the Windows device
- *   container GUID for the monitor interface, when available.
+ * - `SDL_PROP_DISPLAY_WINDOWS_DISPLAYCONFIG_PATH_STRING`: an identifier
+ *   derived from DisplayConfig adapter/source/target path information,
+ *   useful for diagnostics and correlation.
+ * - `SDL_PROP_DISPLAY_WINDOWS_CONTAINER_ID_STRING`: a compatibility alias
+ *   for the Windows monitor device container GUID. This is the same value as
+ *   `SDL_PROP_DISPLAY_STABLE_ID_STRING` when available.
  *
  * \param displayID the instance ID of the display to query.
  * \returns a valid property ID on success or 0 on failure; call
@@ -694,7 +697,7 @@ extern SDL_DECLSPEC SDL_PropertiesID SDLCALL SDL_GetDisplayProperties(SDL_Displa
 #define SDL_PROP_DISPLAY_WAYLAND_WL_OUTPUT_POINTER       "SDL.display.wayland.wl_output"
 #define SDL_PROP_DISPLAY_WINDOWS_HMONITOR_POINTER        "SDL.display.windows.hmonitor"
 #define SDL_PROP_DISPLAY_WINDOWS_DISPLAYCONFIG_PATH_STRING "SDL.display.windows.displayconfig_path"
-#define SDL_PROP_DISPLAY_WINDOWS_CONTAINER_ID_STRING      "SDL.display.windows.container_id"
+#define SDL_PROP_DISPLAY_WINDOWS_CONTAINER_ID_STRING      SDL_PROP_DISPLAY_STABLE_ID_STRING
 
 /**
  * Get the name of a display in UTF-8 encoding.

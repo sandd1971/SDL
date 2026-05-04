@@ -117,13 +117,13 @@ static void SetAudioDeviceIdentityProperties(SDL_AudioDevice *device, IMMDevice 
         return;
     }
 
+    bool have_stable_id = false;
     char *endpoint_utf8 = WIN_StringToUTF8W(devid);
     if (!endpoint_utf8) {
         return;
     }
 
     SDL_SetStringProperty(device->props, "SDL.audio.device.windows.endpoint_id", endpoint_utf8);
-    SDL_SetStringProperty(device->props, "SDL.audio.device.stable_id", endpoint_utf8);
     SDL_free(endpoint_utf8);
 
     if (immdevice) {
@@ -147,13 +147,23 @@ static void SetAudioDeviceIdentityProperties(SDL_AudioDevice *device, IMMDevice 
                 if (container_text) {
                     char *container_utf8 = WIN_StringToUTF8W(container_text);
                     if (container_utf8) {
+                        SDL_SetStringProperty(device->props, "SDL.audio.device.stable_id", container_utf8);
                         SDL_SetStringProperty(device->props, "SDL.audio.device.windows.container_id", container_utf8);
+                        have_stable_id = true;
                         SDL_free(container_utf8);
                     }
                 }
             }
             PropVariantClear(&var);
             IPropertyStore_Release(props);
+        }
+    }
+
+    if (!have_stable_id) {
+        endpoint_utf8 = WIN_StringToUTF8W(devid);
+        if (endpoint_utf8) {
+            SDL_SetStringProperty(device->props, "SDL.audio.device.stable_id", endpoint_utf8);
+            SDL_free(endpoint_utf8);
         }
     }
 }
@@ -250,6 +260,167 @@ static SDL_AudioDevice *SDL_IMMDevice_Add(const bool recording, IMMDevice *immde
     return device;
 }
 
+static const char *GetIMMFlowName(const bool recording)
+{
+    return recording ? "capture" : "playback";
+}
+
+static bool IsIMMDeviceIDInList(const WCHAR *devid, WCHAR **ids, int count)
+{
+    if (!devid || !ids || (count <= 0)) {
+        return false;
+    }
+
+    for (int i = 0; i < count; ++i) {
+        if (ids[i] && (SDL_wcscmp(devid, ids[i]) == 0)) {
+            return true;
+        }
+    }
+
+    return false;
+}
+
+typedef struct SDL_IMMDevice_ReconcileStaleData
+{
+    const bool recording;
+    WCHAR **active_devids;
+    int active_count;
+    SDL_AudioDeviceID skipped_instance_ids[64];
+    int skipped_count;
+} SDL_IMMDevice_ReconcileStaleData;
+
+static bool FindStaleIMMDeviceCallback(SDL_AudioDevice *device, void *userdata)
+{
+    SDL_IMMDevice_ReconcileStaleData *data = (SDL_IMMDevice_ReconcileStaleData *)userdata;
+    if (!device || !data) {
+        return false;
+    }
+
+    if (device->recording != data->recording || SDL_GetAtomicInt(&device->zombie)) {
+        return false;
+    }
+
+    for (int i = 0; i < data->skipped_count; ++i) {
+        if (data->skipped_instance_ids[i] == device->instance_id) {
+            return false;
+        }
+    }
+
+    if (!device->handle) {
+        return false;
+    }
+
+    const SDL_IMMDevice_HandleData *handle = (const SDL_IMMDevice_HandleData *)device->handle;
+    if (!handle->immdevice_id) {
+        return false;
+    }
+
+    return !IsIMMDeviceIDInList(handle->immdevice_id, data->active_devids, data->active_count);
+}
+
+static void SDL_IMMDevice_ReconcileFlow(const bool recording, SDL_AudioFormat force_format, bool supports_recording_playback_devices)
+{
+    IMMDeviceCollection *collection = NULL;
+    if (FAILED(IMMDeviceEnumerator_EnumAudioEndpoints(enumerator, recording ? eCapture : eRender, DEVICE_STATE_ACTIVE, &collection))) {
+        return;
+    }
+
+    UINT total = 0;
+    if (FAILED(IMMDeviceCollection_GetCount(collection, &total))) {
+        IMMDeviceCollection_Release(collection);
+        return;
+    }
+
+    WCHAR **active_devids = NULL;
+    int active_count = 0;
+    if (total > 0) {
+        active_devids = (WCHAR **)SDL_calloc(total, sizeof(*active_devids));
+        if (!active_devids) {
+            IMMDeviceCollection_Release(collection);
+            return;
+        }
+    }
+
+    int recovered_missing = 0;
+
+    for (UINT i = 0; i < total; ++i) {
+        IMMDevice *immdevice = NULL;
+        if (FAILED(IMMDeviceCollection_Item(collection, i, &immdevice))) {
+            continue;
+        }
+
+        LPWSTR devid = NULL;
+        if (SUCCEEDED(IMMDevice_GetId(immdevice, &devid)) && devid) {
+            if (active_devids && (active_count < (int)total)) {
+                active_devids[active_count] = SDL_wcsdup(devid);
+                if (active_devids[active_count]) {
+                    active_count++;
+                }
+            }
+
+            SDL_AudioDevice *existing = SDL_IMMDevice_FindByDevID(devid);
+            const bool already_present = (existing != NULL) && !SDL_GetAtomicInt(&existing->zombie);
+
+            char *devname = NULL;
+            WAVEFORMATEXTENSIBLE fmt;
+            GUID dsoundguid;
+            SDL_zero(fmt);
+            SDL_zero(dsoundguid);
+            GetMMDeviceInfo(immdevice, &devname, &fmt, &dsoundguid);
+            if (devname) {
+                SDL_AudioDevice *added = SDL_IMMDevice_Add(recording, immdevice, devname, &fmt, devid, &dsoundguid, force_format, supports_recording_playback_devices);
+                if (!already_present && added) {
+                    ++recovered_missing;
+                }
+                SDL_free(devname);
+            }
+            CoTaskMemFree(devid);
+        }
+
+        IMMDevice_Release(immdevice);
+    }
+
+    IMMDeviceCollection_Release(collection);
+
+    SDL_IMMDevice_ReconcileStaleData stale_data = {
+        recording,
+        active_devids,
+        active_count,
+        { 0 },
+        0
+    };
+
+    // Disconnect any non-zombie SDL device that no longer appears in the current active MMDevice set.
+    int disconnected_stale = 0;
+    for (int i = 0; i < 64; ++i) {
+        SDL_AudioDevice *stale = SDL_FindPhysicalAudioDeviceByCallback(FindStaleIMMDeviceCallback, &stale_data);
+        if (!stale) {
+            break;
+        }
+
+        if (stale_data.skipped_count < (int)SDL_arraysize(stale_data.skipped_instance_ids)) {
+            stale_data.skipped_instance_ids[stale_data.skipped_count++] = stale->instance_id;
+        }
+
+        immcallbacks.audio_device_disconnected(stale);
+        ++disconnected_stale;
+    }
+
+    if (recovered_missing > 0 || disconnected_stale > 0) {
+        SDL_LogWarn(SDL_LOG_CATEGORY_AUDIO,
+                    "WASAPI reconcile (%s): recovered=%d disconnected_stale=%d active_endpoints=%d",
+                    GetIMMFlowName(recording),
+                    recovered_missing,
+                    disconnected_stale,
+                    active_count);
+    }
+
+    for (int i = 0; i < active_count; ++i) {
+        SDL_free(active_devids[i]);
+    }
+    SDL_free(active_devids);
+}
+
 /* We need a COM subclass of IMMNotificationClient for hotplug support, which is
    easy in C++, but we have to tapdance more to make work in C.
    Thanks to this page for coaching on how to make this work:
@@ -340,6 +511,9 @@ static HRESULT STDMETHODCALLTYPE SDLMMNotificationClient_OnDeviceStateChanged(IM
                 } else {
                     immcallbacks.audio_device_disconnected(SDL_IMMDevice_FindByDevID(pwstrDeviceId));
                 }
+
+                // Reconcile against the full active endpoint set after every state transition.
+                SDL_IMMDevice_ReconcileFlow(recording, client->force_format, client->supports_recording_playback_devices);
             }
             IMMEndpoint_Release(endpoint);
         }

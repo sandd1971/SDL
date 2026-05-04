@@ -61,6 +61,10 @@
 
 // #define HIGHDPI_DEBUG
 
+// Fallback refresh interval for display topology reconciliation when WM_DISPLAYCHANGE is missed.
+static const Uint64 SDL_DISPLAY_REFRESH_FALLBACK_INTERVAL_MS = 2000;
+static Uint64 SDL_display_refresh_fallback_deadline = 0;
+
 // Undocumented window messages
 #ifndef WM_NCUAHDRAWCAPTION
 #define WM_NCUAHDRAWCAPTION 0xAE
@@ -2648,6 +2652,15 @@ void WIN_PumpEvents(SDL_VideoDevice *_this)
         }
 
         SDL_processing_messages = false;
+    }
+
+    // Keep display list in sync even if WM_DISPLAYCHANGE is dropped or delayed.
+    {
+        const Uint64 now = SDL_GetTicks();
+        if ((SDL_display_refresh_fallback_deadline == 0) || SDL_TICKS_PASSED(now, SDL_display_refresh_fallback_deadline)) {
+            WIN_RefreshDisplays(_this);
+            SDL_display_refresh_fallback_deadline = now + SDL_DISPLAY_REFRESH_FALLBACK_INTERVAL_MS;
+        }
     }
 
 #if !defined(SDL_PLATFORM_XBOXONE) && !defined(SDL_PLATFORM_XBOXSERIES)
